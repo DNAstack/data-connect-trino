@@ -4,7 +4,7 @@
 ## Stage 1: Build and test the Java Sources
 ##
 
-FROM amazoncorretto:21-alpine@sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7 AS build
+FROM us-central1-docker.pkg.dev/dnastack-container-store/dockerhub/library/amazoncorretto:21.0.13-alpine3.24@sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7 AS build
 ARG APP_NAME
 ARG APP_VERSION
 
@@ -39,7 +39,7 @@ RUN rm /build/.m2/settings*.xml
 
 # This stage uses a JRE rather than JDK because it doesn't have to build anything; it just runs the fat jar
 # produced by the previous stage.
-FROM amazoncorretto:21-alpine@sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7
+FROM us-central1-docker.pkg.dev/dnastack-container-store/dockerhub/library/amazoncorretto:21.0.13-alpine3.24@sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7
 ARG APP_NAME
 ARG APP_VERSION
 
