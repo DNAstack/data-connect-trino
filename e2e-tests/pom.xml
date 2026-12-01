@@ -27,7 +27,7 @@
 		<logback.version>1.5.25</logback.version>
 		<dd-javac-plugin.version>0.2.4</dd-javac-plugin.version>
 		<rest-assured.version>5.5.6</rest-assured.version>
-		<lombok.version>1.18.42</lombok.version>
+		<lombok.version>1.18.48</lombok.version>
 		<awaitility.version>4.3.0</awaitility.version>
 		<assertj.version>3.27.7</assertj.version>
 		<guava.version>33.7.2-jre</guava.version>
