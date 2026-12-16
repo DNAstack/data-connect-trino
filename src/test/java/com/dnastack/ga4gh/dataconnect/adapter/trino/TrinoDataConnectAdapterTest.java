@@ -7,6 +7,7 @@ import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoBadlyQualifie
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoNoSuchCatalogException;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoUnknownTenantException;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoUserUnauthorizedException;
+import com.dnastack.ga4gh.dataconnect.model.NetworkOrigin;
 import com.dnastack.ga4gh.dataconnect.model.DataModel;
 import com.dnastack.ga4gh.dataconnect.model.TableData;
 import com.dnastack.ga4gh.dataconnect.model.TablesList;
@@ -201,7 +202,7 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").build();
         mockTrinoClient.cancelQueryStatus = HttpStatus.NO_CONTENT.value();
 
-        dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         assertThat("the page the caller offered is the one relayed to Trino",
                 mockTrinoClient.cancelledPages, Matchers.contains(RELAYED_PAGE));
@@ -216,7 +217,7 @@ public class TrinoDataConnectAdapterTest {
         mockTrinoClient.cancelQueryStatus = HttpStatus.NOT_FOUND.value();
 
         try {
-            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
+            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Expected a rejected page to fail the cancellation");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
@@ -232,7 +233,7 @@ public class TrinoDataConnectAdapterTest {
                 "v1/statement/executing/20260902_074525_06412_fnmag/yb4d5fc239db718acc29d20a1d38d6522143ae656/6";
 
         try {
-            dataConnectAdapter.deleteQueryJob(pageOfAnotherQuery, currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
+            dataConnectAdapter.deleteQueryJob(pageOfAnotherQuery, currentQueryJob.getId(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Expected a page belonging to another query to fail the cancellation");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
@@ -251,7 +252,7 @@ public class TrinoDataConnectAdapterTest {
         String managementPath = "v1/query/" + currentQueryJob.getId();
 
         try {
-            dataConnectAdapter.deleteQueryJob(managementPath, currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
+            dataConnectAdapter.deleteQueryJob(managementPath, currentQueryJob.getId(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Expected the Trino management path to fail the cancellation");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
@@ -268,7 +269,7 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").build();
 
         try {
-            dataConnectAdapter.deleteQueryJob("", currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
+            dataConnectAdapter.deleteQueryJob("", currentQueryJob.getId(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Expected a cancellation naming no page to fail");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
@@ -283,7 +284,7 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = null;
 
         try {
-            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, "20260902_000000_00001_fnmag", new MockHttpServletRequest(), Map.of());
+            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, "20260902_000000_00001_fnmag", NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Expected an unknown query job to fail the cancellation");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo("20260902_000000_00001_fnmag"));
@@ -302,18 +303,14 @@ public class TrinoDataConnectAdapterTest {
         // would throw IllegalStateException instead of InvalidQueryJobException, failing this test for the right
         // reason to show a page validation bypass.
         try {
-            dataConnectAdapter.getNextSearchPage(pageOfAnotherQuery, currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
+            dataConnectAdapter.getNextSearchPage(pageOfAnotherQuery, currentQueryJob.getId(), new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Expected a page belonging to another query to be rejected");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
         }
     }
 
-    private static MockHttpServletRequest requestFrom(String networkOrigin) {
-        MockHttpServletRequest request = new MockHttpServletRequest();
-        request.addHeader("DNAstack-Network-Origin", networkOrigin);
-        return request;
-    }
+    private static final NetworkOrigin TRE_1 = new NetworkOrigin.PrivateNetwork("tre-1");
 
     /** One page of a query whose results Trino has finished sending. */
     private static final String LAST_PAGE = """
@@ -324,19 +321,17 @@ public class TrinoDataConnectAdapterTest {
     public void search_should_recordThePrivateNetwork_when_theQueryStartsFromOne() {
         mockTrinoClient.setResponsePages(List.of(LAST_PAGE));
 
-        dataConnectAdapter.search("SELECT 1", requestFrom("tre-1"), Map.of(), null);
+        dataConnectAdapter.search("SELECT 1", new MockHttpServletRequest(), TRE_1, Map.of(), null);
 
         assertThat(currentQueryJob.getNetworkOrigin(), equalTo("tre-1"));
     }
 
     @Test
-    public void search_should_recordNoNetwork_when_theQueryStartsFromThePublicInternet() {
-        mockTrinoClient.setResponsePages(List.of(LAST_PAGE, LAST_PAGE));
+    public void search_should_recordNoNetwork_when_theQueryStartsFromNoPrivateNetwork() {
+        mockTrinoClient.setResponsePages(List.of(LAST_PAGE));
 
-        dataConnectAdapter.search("SELECT 1", requestFrom("public"), Map.of(), null);
-        assertThat(currentQueryJob.getNetworkOrigin(), nullValue());
+        dataConnectAdapter.search("SELECT 1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
 
-        dataConnectAdapter.search("SELECT 1", new MockHttpServletRequest(), Map.of(), null);
         assertThat(currentQueryJob.getNetworkOrigin(), nullValue());
     }
 
@@ -345,10 +340,10 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").networkOrigin("tre-1").build();
 
         // No Trino responses are set up: asking Trino for the page would throw IllegalStateException.
-        for (MockHttpServletRequest request : List.of(requestFrom("public"), requestFrom("tre-2"), new MockHttpServletRequest())) {
+        for (NetworkOrigin origin : List.of(NetworkOrigin.NO_PRIVATE_NETWORK, new NetworkOrigin.PrivateNetwork("tre-2"))) {
             try {
-                dataConnectAdapter.getNextSearchPage(RELAYED_PAGE, currentQueryJob.getId(), request, Map.of());
-                fail("Expected a page request from " + request.getHeader("DNAstack-Network-Origin") + " to be refused");
+                dataConnectAdapter.getNextSearchPage(RELAYED_PAGE, currentQueryJob.getId(), new MockHttpServletRequest(), origin, Map.of());
+                fail("Expected a page request from " + origin + " to be refused");
             } catch (InvalidQueryJobException expected) {
                 assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
             }
@@ -361,7 +356,7 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").networkOrigin("tre-1").query("SELECT 1").build();
         mockTrinoClient.setResponsePages(List.of(LAST_PAGE));
 
-        TableData page = dataConnectAdapter.getNextSearchPage(RELAYED_PAGE, currentQueryJob.getId(), requestFrom("tre-1"), Map.of());
+        TableData page = dataConnectAdapter.getNextSearchPage(RELAYED_PAGE, currentQueryJob.getId(), new MockHttpServletRequest(), TRE_1, Map.of());
 
         assertThat(page.getPagination().getNextPageUrl(), nullValue());
     }
@@ -371,7 +366,7 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").query("SELECT 1").build();
         mockTrinoClient.setResponsePages(List.of(LAST_PAGE));
 
-        TableData page = dataConnectAdapter.getNextSearchPage(RELAYED_PAGE, currentQueryJob.getId(), requestFrom("tre-1"), Map.of());
+        TableData page = dataConnectAdapter.getNextSearchPage(RELAYED_PAGE, currentQueryJob.getId(), new MockHttpServletRequest(), TRE_1, Map.of());
 
         assertThat(page.getPagination().getNextPageUrl(), nullValue());
     }
@@ -381,7 +376,7 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").networkOrigin("tre-1").build();
 
         try {
-            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), requestFrom("public"), Map.of());
+            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Expected a cancellation from another network to be refused");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
@@ -395,7 +390,7 @@ public class TrinoDataConnectAdapterTest {
     public void deleteQueryJob_should_cancelTheQuery_when_theRequestComesFromTheNetworkTheQueryStartedFrom() {
         currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").networkOrigin("tre-1").build();
 
-        dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), requestFrom("tre-1"), Map.of());
+        dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), TRE_1, Map.of());
 
         assertThat(mockTrinoClient.cancelledPages, Matchers.contains(RELAYED_PAGE));
     }
@@ -419,7 +414,7 @@ public class TrinoDataConnectAdapterTest {
         String injectionPayload = "memory.default.sqli_base,(VALUES(31337))";
 
         try {
-            dataConnectAdapter.getTableData(injectionPayload, new MockHttpServletRequest(), Map.of());
+            dataConnectAdapter.getTableData(injectionPayload, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Expected a table name carrying extra SQL to be rejected");
         } catch (TrinoBadlyQualifiedNameException expected) {
             assertThat(expected.getMessage(), containsString(injectionPayload));
@@ -475,9 +470,9 @@ public class TrinoDataConnectAdapterTest {
         ));
 
         // When I try to get table data
-        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
         TableData tableData = dataConnectAdapter.getNextSearchPage(
-                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), Map.of());
+                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         // Then
         assertThat("Ensure that the field is not empty",
@@ -523,9 +518,9 @@ public class TrinoDataConnectAdapterTest {
         ));
 
         // When I try to get table data
-        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
         TableData tableData = dataConnectAdapter.getNextSearchPage(
-                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), Map.of());
+                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         // Then
         assertThat("Ensure that the field is null",
@@ -574,9 +569,9 @@ public class TrinoDataConnectAdapterTest {
         ));
 
         // When I try to get table data
-        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
         TableData tableData = dataConnectAdapter.getNextSearchPage(
-                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), Map.of());
+                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         // Then
         Map<?, ?> valueCountsRow = (Map<?, ?>) tableData.getData().getFirst().get("value_counts");
@@ -626,9 +621,9 @@ public class TrinoDataConnectAdapterTest {
         ));
 
         // When I try to get table data
-        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
         TableData tableData = dataConnectAdapter.getNextSearchPage(
-                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), Map.of());
+                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         // Then
         assertThat("The row value should be null",
@@ -658,9 +653,9 @@ public class TrinoDataConnectAdapterTest {
         ));
 
         // When I try to get table data
-        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
         TableData tableData = dataConnectAdapter.getNextSearchPage(
-                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), Map.of());
+                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         // Then
         assertThat("Adapter should not have found a row of data (this tests that we've mocked Trino correctly)",
@@ -694,9 +689,9 @@ public class TrinoDataConnectAdapterTest {
         ));
 
         // When I try to get table data
-        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
         TableData tableData = dataConnectAdapter.getNextSearchPage(
-                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), Map.of());
+                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         // Then
         assertThat("Adapter should have found a row of data (this tests that we've mocked Trino correctly)",
@@ -731,9 +726,9 @@ public class TrinoDataConnectAdapterTest {
         fakeDataModel = null;
 
         // When I try to get table data
-        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
         TableData tableData = dataConnectAdapter.getNextSearchPage(
-                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), Map.of());
+                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         // Then
         assertThat("Adapter should have found a row of data (this tests that we've mocked Trino correctly)",
@@ -765,9 +760,9 @@ public class TrinoDataConnectAdapterTest {
         fakeDataModel = null;
 
         // When I try to get table data
-        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
         TableData tableData = dataConnectAdapter.getNextSearchPage(
-                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), Map.of());
+                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         // Then
         assertThat("Adapter should not have found a row of data (this tests that we've mocked Trino correctly)",
@@ -800,9 +795,9 @@ public class TrinoDataConnectAdapterTest {
         fakeDataModel = null;
 
         // When I try to get table data
-        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+        dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
         TableData tableData = dataConnectAdapter.getNextSearchPage(
-                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), Map.of());
+                "v1/statement/executing/fake-req-1/slug/1", "fake-req-1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
 
         // Then
         assertThat("Adapter should not have found a row of data (this tests that we've mocked Trino correctly)",
@@ -875,7 +870,7 @@ public class TrinoDataConnectAdapterTest {
 
         // When I try to get table data
         try {
-            dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+            dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Should have thrown a TrinoUserUnauthorizedException");
         } catch (TrinoUserUnauthorizedException e) {
 
@@ -925,7 +920,7 @@ public class TrinoDataConnectAdapterTest {
         fakeDataModel = null;
 
         try {
-            dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), Map.of());
+            dataConnectAdapter.getTableData("collections.c1.t1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
             fail("Should have thrown a TrinoUnknownTenantException");
         } catch (TrinoUnknownTenantException e) {
             assertThat(e.getHttpStatus(), equalTo(HttpStatus.SERVICE_UNAVAILABLE));
@@ -1299,7 +1294,7 @@ public class TrinoDataConnectAdapterTest {
         ));
 
         tenantContextAccessor.runAs(tenantId, () ->
-                dataConnectAdapter.search("SELECT 1", new MockHttpServletRequest(), Map.of(), null));
+                dataConnectAdapter.search("SELECT 1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null));
 
         assertThat(currentQueryJob.getTenantId(), equalTo(tenantId));
     }
@@ -1338,7 +1333,7 @@ public class TrinoDataConnectAdapterTest {
         ));
 
         TableData tableData = tenantContextAccessor.runAs(tenantId, () ->
-                dataConnectAdapter.search("SELECT 1", request, Map.of(), null));
+                dataConnectAdapter.search("SELECT 1", request, NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null));
 
         assertThat(tableData.getPagination().getNextPageUrl().toString(),
                 equalTo(getExpectedBaseUrl() + "/tenants/" + tenantId
@@ -1359,7 +1354,7 @@ public class TrinoDataConnectAdapterTest {
                         """
         ));
 
-        TableData tableData = dataConnectAdapter.search("SELECT 1", request, Map.of(), null);
+        TableData tableData = dataConnectAdapter.search("SELECT 1", request, NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
 
         assertThat(tableData.getPagination().getNextPageUrl().toString(),
                 equalTo(getExpectedBaseUrl() + "/search/v1/statement/executing/fake-req-1/slug/1?queryJobId=fake-req-1"));

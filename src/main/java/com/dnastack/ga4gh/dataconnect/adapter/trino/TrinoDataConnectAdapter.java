@@ -64,11 +64,6 @@ public class TrinoDataConnectAdapter {
     // SQL (getTableData, getTableInfo's fallback, attachCommentsToDataModel), so it must reject anything a caller
     // could use to inject SQL beyond the qualified name -- quotes, commas, parentheses, whitespace -- not just
     // sanity-check the general shape.
-    /** The header naming the network a request came from: a private network's id, or {@value #PUBLIC_NETWORK_ORIGIN}. */
-    static final String NETWORK_ORIGIN_HEADER = "DNAstack-Network-Origin";
-
-    static final String PUBLIC_NETWORK_ORIGIN = "public";
-
     private static final Pattern qualifiedNameMatcher =
         Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_-]*\\.[a-zA-Z_][a-zA-Z0-9_-]*\\.[a-zA-Z0-9_][a-zA-Z0-9_-]*$");
 
@@ -246,6 +241,7 @@ public class TrinoDataConnectAdapter {
 
     // Perform the given query and gather ALL results, by following Trino's nextUrl links
     // The query should NOT contain any functions that would not be recognized by Trino.
+    // The query job records no network: every page is read here, and no page link leaves this method.
     public TableData searchAll(
         String statement,
         HttpServletRequest request,
@@ -253,12 +249,12 @@ public class TrinoDataConnectAdapter {
         DataModel dataModel
     ) {
         log.debug("searchAll: Query: {}", statement);
-        TableData tableData = search(statement, request, extraCredentials, dataModel);
+        TableData tableData = search(statement, request, NetworkOrigin.NO_PRIVATE_NETWORK, extraCredentials, dataModel);
         while (hasMore(tableData)) {
             log.debug("searchAll: Autoloading next page of data");
             String queryJobId = tableData.getPagination().getQueryJobId();
             String nextSearchPage = tableData.getPagination().getTrinoNextPageUrl().getPath();
-            TableData nextPage = getNextSearchPage(nextSearchPage, queryJobId, request, extraCredentials);
+            TableData nextPage = getNextSearchPage(nextSearchPage, queryJobId, request, NetworkOrigin.NO_PRIVATE_NETWORK, extraCredentials);
             log.debug("searchAll: nextPage.size(): {}", nextPage.getData().size());
             tableData.append(nextPage);
         }
@@ -272,15 +268,22 @@ public class TrinoDataConnectAdapter {
         return tableData;
     }
 
+    /**
+     * Starts {@code query} and returns its first page.
+     *
+     * @param origin the network the query is started from; only requests from the same network may read its later
+     *               pages or cancel it
+     */
     public TableData search(
         String query,
         HttpServletRequest request,
+        NetworkOrigin origin,
         Map<String, String> extraCredentials,
         DataModel dataModel
     ) {
         String rewrittenQuery = applyQueryRewrites(query);
         TrinoDataPage response = client.query(rewrittenQuery, extraCredentials);
-        QueryJob queryJob = createQueryJob(response.id(), query, dataModel, pathOnly(response.nextUri()), request);
+        QueryJob queryJob = createQueryJob(response.id(), query, dataModel, pathOnly(response.nextUri()), origin);
         return toTableData(response, queryJob, request);
     }
 
@@ -305,17 +308,25 @@ public class TrinoDataConnectAdapter {
         return segments.contains(queryJobId) && !segments.contains("..");
     }
 
+    /**
+     * The page {@code page} of query job {@code queryJobId}.
+     *
+     * @param origin the network the request comes from, which must be the one the query was started from
+     * @throws InvalidQueryJobException if the page belongs to another query, there is no such query job, or the query
+     * was started from another network
+     */
     public TableData getNextSearchPage(
         String page,
         String queryJobId,
         HttpServletRequest request,
+        NetworkOrigin origin,
         Map<String, String> extraCredentials
     ) {
         if (!isStatementPageOf(page, queryJobId)) {
             log.info("getNextSearchPage rejecting args: page {} is not a results page of query job {}", page, queryJobId);
             throw new InvalidQueryJobException(queryJobId);
         }
-        QueryJob queryJob = getQueryJobFrom(queryJobId, request);
+        QueryJob queryJob = getQueryJobFrom(queryJobId, origin);
 
         TrinoDataPage response = client.next(page, extraCredentials);
         log.debug("[getNextSearchPage]response = {}", response);
@@ -339,12 +350,12 @@ public class TrinoDataConnectAdapter {
      *
      * @param page the next-page path of the query to cancel
      * @param queryJobId the id of the query to cancel (must match the queryJobId embedded in {@code page})
-     * @param request the request to cancel, which must come from the network the query was started from
+     * @param origin the network the request comes from, which must be the one the query was started from
      * @param extraCredentials additional credentials required for Trino access
      * @throws InvalidQueryJobException if the page belongs to another query, there is no such query job, the request
      * comes from another network than the query was started from, or Trino does not recognize the page
      */
-    public void deleteQueryJob(String page, String queryJobId, HttpServletRequest request, Map<String, String> extraCredentials) {
+    public void deleteQueryJob(String page, String queryJobId, NetworkOrigin origin, Map<String, String> extraCredentials) {
         if (!isStatementPageOf(page, queryJobId)) {
             log.info("deleteQueryJob rejecting args: page {} is not a results page of query job {}", page, queryJobId);
             throw new InvalidQueryJobException(queryJobId);
@@ -355,7 +366,7 @@ public class TrinoDataConnectAdapter {
         // queryJobId is guessable, while Trino's random slug in the page path is not. Cancelling a query is
         // therefore exactly as hard as reading its next page: both come down to holding a page path Trino issued,
         // from the network the query was started from.
-        getQueryJobFrom(queryJobId, request);
+        getQueryJobFrom(queryJobId, origin);
 
         int trinoStatus = client.cancelQuery(page, extraCredentials);
         if (trinoStatus == HttpStatus.NOT_FOUND.value()) {
@@ -372,7 +383,7 @@ public class TrinoDataConnectAdapter {
             dao -> dao.setQueryFinishedAndLastActivityTime(tenantContextAccessor.getTenantId(), queryJobId));
     }
 
-    private QueryJob createQueryJob(String queryId, String query, DataModel dataModel, String nextPageUrl, HttpServletRequest request) {
+    private QueryJob createQueryJob(String queryId, String query, DataModel dataModel, String nextPageUrl, NetworkOrigin origin) {
 
         String tableSchema = null;
         if (dataModel != null) {
@@ -393,7 +404,7 @@ public class TrinoDataConnectAdapter {
             .lastActivityAt(currentTime)
             .schema(tableSchema)
             .nextPageUrl(nextPageUrl)
-            .networkOrigin(privateNetworkOf(request))
+            .networkOrigin(origin instanceof NetworkOrigin.PrivateNetwork network ? network.id() : null)
             .build();
 
         jdbi.useExtension(QueryJobDao.class, dao -> dao.create(queryJob));
@@ -571,7 +582,13 @@ public class TrinoDataConnectAdapter {
         return trinoCatalog.getTablesList(nextPage, request, extraCredentials);
     }
 
-    public TableData getTableData(String tableName, HttpServletRequest request, Map<String, String> extraCredentials) {
+    /**
+     * Starts reading table {@code tableName} and returns the first page.
+     *
+     * @param origin the network the read is started from; only requests from the same network may read its later
+     *               pages or cancel it
+     */
+    public TableData getTableData(String tableName, HttpServletRequest request, NetworkOrigin origin, Map<String, String> extraCredentials) {
         if (!isValidTrinoName(tableName)) {
             //triggers a 404.
             throw new TrinoBadlyQualifiedNameException("Invalid tablename " + tableName + " -- expected name in format <catalog>.<schema>.<tableName>");
@@ -579,7 +596,7 @@ public class TrinoDataConnectAdapter {
 
         // Get table JSON schema from tables registry if one exists for this table (for tables from trino-public)
         DataModel dataModel = getDataModelFromSupplier(tableName);
-        TableData tableData = search("SELECT * FROM " + tableName, request, extraCredentials, dataModel);
+        TableData tableData = search("SELECT * FROM " + tableName, request, origin, extraCredentials, dataModel);
 
         // Populate the dataModel only if there is tableData
         if (!tableData.getData().isEmpty()) {
@@ -1154,29 +1171,19 @@ public class TrinoDataConnectAdapter {
     }
 
     /**
-     * Query job {@code id}, when {@code request} may continue it: a query started from a private network may be
-     * continued only from that network. Trino checks a query's access once, when it plans the query, so its later pages
-     * carry the access of the network it was started from. Any other request is told there is no such query job.
+     * Query job {@code id}, when a request from {@code origin} may continue it: a query started from a private network
+     * may be continued only from that network. Trino checks a query's access once, when it plans the query, so its later
+     * pages carry the access of the network it was started from. Any other request is told there is no such query job.
      */
-    private QueryJob getQueryJobFrom(String id, HttpServletRequest request) {
+    private QueryJob getQueryJobFrom(String id, NetworkOrigin origin) {
         QueryJob queryJob = getQueryJob(id);
         String startedFrom = queryJob.getNetworkOrigin();
-        if (startedFrom != null && !startedFrom.equals(privateNetworkOf(request))) {
+        if (startedFrom != null && !new NetworkOrigin.PrivateNetwork(startedFrom).equals(origin)) {
             log.info("Refusing query job {}: it was started from private network {}, and this request comes from {}",
-                id, startedFrom, Objects.requireNonNullElse(privateNetworkOf(request), "no private network"));
+                id, startedFrom, origin);
             throw new InvalidQueryJobException(id);
         }
         return queryJob;
-    }
-
-    /**
-     * The private network {@code request} came from, as its {@value #NETWORK_ORIGIN_HEADER} header names it, or null
-     * when it names none. The gateway sets the header on every external request, and a service relaying a request
-     * passes on the origin it was given.
-     */
-    private static String privateNetworkOf(HttpServletRequest request) {
-        String origin = request.getHeader(NETWORK_ORIGIN_HEADER);
-        return origin == null || origin.isBlank() || PUBLIC_NETWORK_ORIGIN.equals(origin) ? null : origin;
     }
 
     /**

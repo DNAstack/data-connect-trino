@@ -8,6 +8,7 @@ import com.dnastack.ga4gh.dataconnect.adapter.security.ClientSuppliedCredentials
 import com.dnastack.ga4gh.dataconnect.adapter.shared.QueryJobAppenderAuditEventCustomizer;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.TrinoDataConnectAdapter;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TableApiErrorException;
+import com.dnastack.ga4gh.dataconnect.model.NetworkOrigin;
 import com.dnastack.ga4gh.dataconnect.model.TableData;
 import com.dnastack.ga4gh.dataconnect.model.TableInfo;
 import com.dnastack.ga4gh.dataconnect.model.TablesList;
@@ -112,13 +113,14 @@ public class TablesController {
     @GetMapping(value = {"/table/{table_name}/data", "/tenants/{tenantId}/table/{table_name}/data"})
     public TableData getTableData(@PathVariable("table_name") String tableName,
                                   HttpServletRequest request,
+                                  @RequestHeader(value = NetworkOrigin.HEADER, required = false) String networkOriginHeader,
                                   @AuditIgnore @RequestHeader(value = "GA4GH-Search-Authorization", defaultValue = "") List<String> clientSuppliedCredentials) {
 
         TableData tableData;
 
         try {
             tableData = trinoDataConnectAdapter
-                .getTableData(tableName, request, clientSuppliedCredentialsReader.parse(clientSuppliedCredentials));
+                .getTableData(tableName, request, NetworkOrigin.fromHeader(networkOriginHeader), clientSuppliedCredentialsReader.parse(clientSuppliedCredentials));
         } catch (Exception ex) {
             throw new TableApiErrorException(ex);
         }
