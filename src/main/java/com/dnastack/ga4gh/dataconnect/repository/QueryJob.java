@@ -38,4 +38,11 @@ public class QueryJob {
     private Instant lastActivityAt;
 
     private String nextPageUrl;
+
+    /**
+     * The private network the query was started from, as the {@code DNAstack-Network-Origin} request header named it,
+     * or null when it was started from no private network. Only a request from that same network may read the
+     * query's pages or cancel it.
+     */
+    private String networkOrigin;
 }

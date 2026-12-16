@@ -179,7 +179,7 @@ public class DataConnectController {
         String page = relayedPagePath(request.getRequestURI());
         log.info("Terminating query with ID: {}", queryJobId);
         try {
-            trinoDataConnectAdapter.deleteQueryJob(page, queryJobId, clientSuppliedCredentialsReader.parse(clientSuppliedCredentials));
+            trinoDataConnectAdapter.deleteQueryJob(page, queryJobId, request, clientSuppliedCredentialsReader.parse(clientSuppliedCredentials));
         } catch (Exception ex) {
             // TableApiErrorException carries the status ex asks for, and the error body a GET of the same page
             // would return.

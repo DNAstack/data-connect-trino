@@ -201,7 +201,7 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").build();
         mockTrinoClient.cancelQueryStatus = HttpStatus.NO_CONTENT.value();
 
-        dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), Map.of());
+        dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
 
         assertThat("the page the caller offered is the one relayed to Trino",
                 mockTrinoClient.cancelledPages, Matchers.contains(RELAYED_PAGE));
@@ -216,7 +216,7 @@ public class TrinoDataConnectAdapterTest {
         mockTrinoClient.cancelQueryStatus = HttpStatus.NOT_FOUND.value();
 
         try {
-            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), Map.of());
+            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
             fail("Expected a rejected page to fail the cancellation");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
@@ -232,7 +232,7 @@ public class TrinoDataConnectAdapterTest {
                 "v1/statement/executing/20260902_074525_06412_fnmag/yb4d5fc239db718acc29d20a1d38d6522143ae656/6";
 
         try {
-            dataConnectAdapter.deleteQueryJob(pageOfAnotherQuery, currentQueryJob.getId(), Map.of());
+            dataConnectAdapter.deleteQueryJob(pageOfAnotherQuery, currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
             fail("Expected a page belonging to another query to fail the cancellation");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
@@ -251,7 +251,7 @@ public class TrinoDataConnectAdapterTest {
         String managementPath = "v1/query/" + currentQueryJob.getId();
 
         try {
-            dataConnectAdapter.deleteQueryJob(managementPath, currentQueryJob.getId(), Map.of());
+            dataConnectAdapter.deleteQueryJob(managementPath, currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
             fail("Expected the Trino management path to fail the cancellation");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
@@ -268,7 +268,7 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").build();
 
         try {
-            dataConnectAdapter.deleteQueryJob("", currentQueryJob.getId(), Map.of());
+            dataConnectAdapter.deleteQueryJob("", currentQueryJob.getId(), new MockHttpServletRequest(), Map.of());
             fail("Expected a cancellation naming no page to fail");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
@@ -283,7 +283,7 @@ public class TrinoDataConnectAdapterTest {
         currentQueryJob = null;
 
         try {
-            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, "20260902_000000_00001_fnmag", Map.of());
+            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, "20260902_000000_00001_fnmag", new MockHttpServletRequest(), Map.of());
             fail("Expected an unknown query job to fail the cancellation");
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo("20260902_000000_00001_fnmag"));
@@ -307,6 +307,97 @@ public class TrinoDataConnectAdapterTest {
         } catch (InvalidQueryJobException expected) {
             assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
         }
+    }
+
+    private static MockHttpServletRequest requestFrom(String networkOrigin) {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("DNAstack-Network-Origin", networkOrigin);
+        return request;
+    }
+
+    /** One page of a query whose results Trino has finished sending. */
+    private static final String LAST_PAGE = """
+            {"id": "20260902_203359_48519_fnmag", "columns": [], "data": []}
+            """;
+
+    @Test
+    public void search_should_recordThePrivateNetwork_when_theQueryStartsFromOne() {
+        mockTrinoClient.setResponsePages(List.of(LAST_PAGE));
+
+        dataConnectAdapter.search("SELECT 1", requestFrom("tre-1"), Map.of(), null);
+
+        assertThat(currentQueryJob.getNetworkOrigin(), equalTo("tre-1"));
+    }
+
+    @Test
+    public void search_should_recordNoNetwork_when_theQueryStartsFromThePublicInternet() {
+        mockTrinoClient.setResponsePages(List.of(LAST_PAGE, LAST_PAGE));
+
+        dataConnectAdapter.search("SELECT 1", requestFrom("public"), Map.of(), null);
+        assertThat(currentQueryJob.getNetworkOrigin(), nullValue());
+
+        dataConnectAdapter.search("SELECT 1", new MockHttpServletRequest(), Map.of(), null);
+        assertThat(currentQueryJob.getNetworkOrigin(), nullValue());
+    }
+
+    @Test
+    public void getNextSearchPage_shouldNot_askTrinoForThePage_when_theRequestComesFromAnotherNetwork() {
+        currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").networkOrigin("tre-1").build();
+
+        // No Trino responses are set up: asking Trino for the page would throw IllegalStateException.
+        for (MockHttpServletRequest request : List.of(requestFrom("public"), requestFrom("tre-2"), new MockHttpServletRequest())) {
+            try {
+                dataConnectAdapter.getNextSearchPage(RELAYED_PAGE, currentQueryJob.getId(), request, Map.of());
+                fail("Expected a page request from " + request.getHeader("DNAstack-Network-Origin") + " to be refused");
+            } catch (InvalidQueryJobException expected) {
+                assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
+            }
+        }
+        verify(queryJobDao, never()).setLastActivityAt(any(), any(), any());
+    }
+
+    @Test
+    public void getNextSearchPage_should_returnThePage_when_theRequestComesFromTheNetworkTheQueryStartedFrom() {
+        currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").networkOrigin("tre-1").query("SELECT 1").build();
+        mockTrinoClient.setResponsePages(List.of(LAST_PAGE));
+
+        TableData page = dataConnectAdapter.getNextSearchPage(RELAYED_PAGE, currentQueryJob.getId(), requestFrom("tre-1"), Map.of());
+
+        assertThat(page.getPagination().getNextPageUrl(), nullValue());
+    }
+
+    @Test
+    public void getNextSearchPage_should_returnThePage_when_theQueryStartedFromNoPrivateNetwork() {
+        currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").query("SELECT 1").build();
+        mockTrinoClient.setResponsePages(List.of(LAST_PAGE));
+
+        TableData page = dataConnectAdapter.getNextSearchPage(RELAYED_PAGE, currentQueryJob.getId(), requestFrom("tre-1"), Map.of());
+
+        assertThat(page.getPagination().getNextPageUrl(), nullValue());
+    }
+
+    @Test
+    public void deleteQueryJob_shouldNot_askTrinoToCancel_when_theRequestComesFromAnotherNetwork() {
+        currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").networkOrigin("tre-1").build();
+
+        try {
+            dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), requestFrom("public"), Map.of());
+            fail("Expected a cancellation from another network to be refused");
+        } catch (InvalidQueryJobException expected) {
+            assertThat(expected.getQueryJobId(), equalTo(currentQueryJob.getId()));
+        }
+
+        assertThat(mockTrinoClient.cancelledPages, Matchers.empty());
+        verify(queryJobDao, never()).setQueryFinishedAndLastActivityTime(any(), any());
+    }
+
+    @Test
+    public void deleteQueryJob_should_cancelTheQuery_when_theRequestComesFromTheNetworkTheQueryStartedFrom() {
+        currentQueryJob = QueryJob.builder().id("20260902_203359_48519_fnmag").networkOrigin("tre-1").build();
+
+        dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), requestFrom("tre-1"), Map.of());
+
+        assertThat(mockTrinoClient.cancelledPages, Matchers.contains(RELAYED_PAGE));
     }
 
     @Test

@@ -183,7 +183,7 @@ public class DataConnectControllerMvcTest {
 
         resultActions.andExpect(status().isNoContent());
 
-        verify(trinoDataConnectAdapter).deleteQueryJob(eq(page), eq(queryJobId), any());
+        verify(trinoDataConnectAdapter).deleteQueryJob(eq(page), eq(queryJobId), any(), any());
     }
 
     @Test
@@ -196,7 +196,7 @@ public class DataConnectControllerMvcTest {
                 .andExpect(status().isNoContent());
 
         // The tenant is already bound to the request by this point, and this service offers Trino the page alone.
-        verify(trinoDataConnectAdapter).deleteQueryJob(eq(page), eq(queryJobId), any());
+        verify(trinoDataConnectAdapter).deleteQueryJob(eq(page), eq(queryJobId), any(), any());
     }
 
     @Test
@@ -237,7 +237,7 @@ public class DataConnectControllerMvcTest {
         when(trinoDataConnectAdapter.getTableInfo(anyString(), any(), any()))
                 .thenThrow(new InvalidQueryJobException("a-query-job"));
         doThrow(new InvalidQueryJobException("a-query-job"))
-                .when(trinoDataConnectAdapter).deleteQueryJob(anyString(), anyString(), any());
+                .when(trinoDataConnectAdapter).deleteQueryJob(anyString(), anyString(), any(), any());
 
         Set<String> tablesShape = errorBodyShapeOf(get("/tables"));
         Set<String> tableInfoShape = errorBodyShapeOf(get("/table/{name}/info", "a_table"));
@@ -307,7 +307,7 @@ public class DataConnectControllerMvcTest {
         String page = "v1/statement/executing/20260902_203359_48519_fnmag/y5bb5cace5500a2cf109b1c50c648b009c40a142f/4";
         String queryJobId = "20260902_203359_48519_fnmag";
         doThrow(new InvalidQueryJobException(queryJobId))
-                .when(trinoDataConnectAdapter).deleteQueryJob(anyString(), anyString(), any());
+                .when(trinoDataConnectAdapter).deleteQueryJob(anyString(), anyString(), any(), any());
 
         ResultActions resultActions = mockMvc.perform(
                 delete("/search/" + page).param("queryJobId", queryJobId));
@@ -323,7 +323,7 @@ public class DataConnectControllerMvcTest {
         String page = "v1/statement/executing/20260902_203359_48519_fnmag/y5bb5cace5500a2cf109b1c50c648b009c40a142f/4";
         String queryJobId = "20260902_203359_48519_fnmag";
         doThrow(new TrinoUnexpectedHttpResponseException(503, "Trino answered 503 when asked to cancel a query."))
-                .when(trinoDataConnectAdapter).deleteQueryJob(anyString(), anyString(), any());
+                .when(trinoDataConnectAdapter).deleteQueryJob(anyString(), anyString(), any(), any());
 
         ResultActions resultActions = mockMvc.perform(
                 delete("/search/" + page).param("queryJobId", queryJobId));
