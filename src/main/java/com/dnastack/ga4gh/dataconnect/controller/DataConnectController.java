@@ -9,6 +9,7 @@ import com.dnastack.ga4gh.dataconnect.adapter.shared.QueryJobAppenderAuditEventC
 import com.dnastack.ga4gh.dataconnect.adapter.trino.DataConnectRequest;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.TrinoDataConnectAdapter;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TableApiErrorException;
+import com.dnastack.ga4gh.dataconnect.model.NetworkOrigin;
 import com.dnastack.ga4gh.dataconnect.model.TableData;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -80,14 +81,16 @@ public class DataConnectController {
     @PostMapping(value = {"/search", "/tenants/{tenantId}/search"})
     public TableData search(@RequestBody DataConnectRequest dataConnectRequest,
                             HttpServletRequest request,
+                            @RequestHeader(value = NetworkOrigin.HEADER, required = false) String networkOriginHeader,
                             @AuditIgnore @RequestHeader(value = "GA4GH-Search-Authorization", defaultValue = "") List<String> clientSuppliedCredentials) {
 
         try {
             log.debug("Request: /search query= {}", dataConnectRequest.getSqlQuery());
             // Read once for the whole request: the header does not change between the attempts below.
             final Map<String, String> extraCredentials = clientSuppliedCredentialsReader.parse(clientSuppliedCredentials);
+            final NetworkOrigin origin = NetworkOrigin.fromHeader(networkOriginHeader);
             final TableData tableData = trinoDataConnectAdapter
-                .search(dataConnectRequest.getSqlQuery(), request, extraCredentials, null);
+                .search(dataConnectRequest.getSqlQuery(), request, origin, extraCredentials, null);
 
             // Motivation for the following code is to resolve auth errors in Trino on the POST request rather than during subsequent GET requests.
             // If the Trino query job is not executed within the given limit (~16 seconds) it falls back to return current response.
@@ -101,6 +104,7 @@ public class DataConnectController {
                             relayedPagePath(previousPage.getPagination().getNextPageUrl().getPath()),
                             previousPage.getQueryJob().getId(),
                             request,
+                            origin,
                             extraCredentials);
 
                         previousPage = nextSearchPage;
@@ -123,6 +127,7 @@ public class DataConnectController {
     @GetMapping(value = {"/search/**", "/tenants/{tenantId}/search/**"})
     public TableData getNextPaginatedResponse(@RequestParam("queryJobId") String queryJobId,
                                               HttpServletRequest request,
+                                              @RequestHeader(value = NetworkOrigin.HEADER, required = false) String networkOriginHeader,
                                               @AuditIgnore @RequestHeader(value = "GA4GH-Search-Authorization", defaultValue = "") List<String> clientSuppliedCredentials) {
         String page = relayedPagePath(request.getRequestURI());
         log.debug("Request: /search/** page= {}", page);
@@ -130,7 +135,7 @@ public class DataConnectController {
 
         try {
             tableData = trinoDataConnectAdapter
-                .getNextSearchPage(page, queryJobId, request, clientSuppliedCredentialsReader.parse(clientSuppliedCredentials));
+                .getNextSearchPage(page, queryJobId, request, NetworkOrigin.fromHeader(networkOriginHeader), clientSuppliedCredentialsReader.parse(clientSuppliedCredentials));
         } catch (Exception ex) {
             throw new TableApiErrorException(ex);
         }
@@ -173,13 +178,14 @@ public class DataConnectController {
     @DeleteMapping(value = {"/search/**", "/tenants/{tenantId}/search/**"})
     public ResponseEntity<?> deleteSearchQuery(@RequestParam("queryJobId") String queryJobId,
                                                HttpServletRequest request,
+                                               @RequestHeader(value = NetworkOrigin.HEADER, required = false) String networkOriginHeader,
                                                @AuditIgnore @RequestHeader(value = "GA4GH-Search-Authorization", defaultValue = "") List<String> clientSuppliedCredentials) {
         // A request that names no page at all leaves the page empty, which the adapter rejects like any other
         // page that does not belong to this query job.
         String page = relayedPagePath(request.getRequestURI());
         log.info("Terminating query with ID: {}", queryJobId);
         try {
-            trinoDataConnectAdapter.deleteQueryJob(page, queryJobId, request, clientSuppliedCredentialsReader.parse(clientSuppliedCredentials));
+            trinoDataConnectAdapter.deleteQueryJob(page, queryJobId, NetworkOrigin.fromHeader(networkOriginHeader), clientSuppliedCredentialsReader.parse(clientSuppliedCredentials));
         } catch (Exception ex) {
             // TableApiErrorException carries the status ex asks for, and the error body a GET of the same page
             // would return.

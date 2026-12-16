@@ -7,6 +7,7 @@ import com.dnastack.ga4gh.dataconnect.adapter.trino.TrinoDataConnectAdapter;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.InvalidQueryJobException;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoNoSuchCatalogException;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoUnexpectedHttpResponseException;
+import com.dnastack.ga4gh.dataconnect.model.NetworkOrigin;
 import com.dnastack.ga4gh.dataconnect.model.*;
 import com.dnastack.ga4gh.dataconnect.repository.QueryJob;
 import com.dnastack.ga4gh.dataconnect.tenancy.TenantMirrorResolver;
@@ -173,6 +174,74 @@ public class DataConnectControllerMvcTest {
         verify(trinoDataConnectAdapter).getTablesByCatalogAndSchema(anyString(), anyString(), any(), any());
     }
 
+    private static final NetworkOrigin TRE_1 = new NetworkOrigin.PrivateNetwork("tre-1");
+
+    @Test
+    public void search_should_startAndRetryTheQueryFromTheRequestsNetwork() throws Exception {
+        DataConnectRequest request = new DataConnectRequest();
+        request.setSqlQuery("SELECT * FROM test_table");
+        TableData emptyPage = new TableData(
+                DataModel.builder().ref("http://example.com/ref").build(),
+                new ArrayList<>(),
+                null,
+                new Pagination(null, URI.create("http://localhost:8080/search/page2"), null),
+                QueryJob.builder().id("test-job-123").build());
+        when(trinoDataConnectAdapter.search(anyString(), any(), any(), any(), any())).thenReturn(emptyPage);
+        when(trinoDataConnectAdapter.getNextSearchPage(anyString(), anyString(), any(), any(), any()))
+                .thenReturn(emptyPage);
+
+        mockMvc.perform(post("/search")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.APPLICATION_JSON)
+                        .header("DNAstack-Network-Origin", "tre-1")
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk());
+
+        verify(trinoDataConnectAdapter).search(anyString(), any(), eq(TRE_1), any(), any());
+        verify(trinoDataConnectAdapter, atLeastOnce()).getNextSearchPage(anyString(), anyString(), any(), eq(TRE_1), any());
+        verify(trinoDataConnectAdapter, never()).getNextSearchPage(anyString(), anyString(), any(), eq(NetworkOrigin.NO_PRIVATE_NETWORK), any());
+    }
+
+    @Test
+    public void getNextPaginatedResponse_should_askForThePageFromTheRequestsNetwork_whateverTheHeaderNamesCase() throws Exception {
+        String page = "v1/statement/executing/20260902_203359_48519_fnmag/y5bb5cace5500a2cf109b1c50c648b009c40a142f/4";
+
+        mockMvc.perform(get("/search/" + page).param("queryJobId", "20260902_203359_48519_fnmag")
+                .header("dnastack-network-origin", "tre-1"));
+
+        verify(trinoDataConnectAdapter).getNextSearchPage(eq(page), eq("20260902_203359_48519_fnmag"), any(), eq(TRE_1), any());
+    }
+
+    @Test
+    public void getNextPaginatedResponse_should_askForThePageFromNoPrivateNetwork_when_theRequestNamesNone() throws Exception {
+        String page = "v1/statement/executing/20260902_203359_48519_fnmag/y5bb5cace5500a2cf109b1c50c648b009c40a142f/4";
+
+        mockMvc.perform(get("/search/" + page).param("queryJobId", "20260902_203359_48519_fnmag"));
+        mockMvc.perform(get("/search/" + page).param("queryJobId", "20260902_203359_48519_fnmag")
+                .header("DNAstack-Network-Origin", "public"));
+
+        verify(trinoDataConnectAdapter, times(2))
+                .getNextSearchPage(eq(page), eq("20260902_203359_48519_fnmag"), any(), eq(NetworkOrigin.NO_PRIVATE_NETWORK), any());
+    }
+
+    @Test
+    public void deleteSearchQuery_should_cancelFromTheRequestsNetwork() throws Exception {
+        String page = "v1/statement/executing/20260902_203359_48519_fnmag/y5bb5cace5500a2cf109b1c50c648b009c40a142f/4";
+
+        mockMvc.perform(delete("/search/" + page).param("queryJobId", "20260902_203359_48519_fnmag")
+                        .header("DNAstack-Network-Origin", "tre-1"))
+                .andExpect(status().isNoContent());
+
+        verify(trinoDataConnectAdapter).deleteQueryJob(eq(page), eq("20260902_203359_48519_fnmag"), eq(TRE_1), any());
+    }
+
+    @Test
+    public void getTableData_should_startTheReadFromTheRequestsNetwork() throws Exception {
+        mockMvc.perform(get("/table/{tableName}/data", "c.s.t").header("DNAstack-Network-Origin", "tre-1"));
+
+        verify(trinoDataConnectAdapter).getTableData(eq("c.s.t"), any(), eq(TRE_1), any());
+    }
+
     @Test
     public void deleteSearchQuery_should_relayThePageTheCallerOffered() throws Exception {
         String page = "v1/statement/executing/20260902_203359_48519_fnmag/y5bb5cace5500a2cf109b1c50c648b009c40a142f/4";
@@ -210,8 +279,8 @@ public class DataConnectControllerMvcTest {
                 null,
                 new Pagination(null, URI.create("http://localhost:8080/search/page2"), null),
                 QueryJob.builder().id("test-job-123").build());
-        when(trinoDataConnectAdapter.search(anyString(), any(), any(), any())).thenReturn(emptyPage);
-        when(trinoDataConnectAdapter.getNextSearchPage(anyString(), anyString(), any(), any()))
+        when(trinoDataConnectAdapter.search(anyString(), any(), any(), any(), any())).thenReturn(emptyPage);
+        when(trinoDataConnectAdapter.getNextSearchPage(anyString(), anyString(), any(), any(), any()))
                 .thenReturn(emptyPage);
 
         mockMvc.perform(post("/search")
@@ -222,7 +291,7 @@ public class DataConnectControllerMvcTest {
                 .andExpect(status().isOk());
 
         // The retry exhausted its attempts, so the header was there to be re-read four times over.
-        verify(trinoDataConnectAdapter, times(4)).getNextSearchPage(anyString(), anyString(), any(), any());
+        verify(trinoDataConnectAdapter, times(4)).getNextSearchPage(anyString(), anyString(), any(), any(), any());
         verify(clientSuppliedCredentialsReader, times(1)).parse(List.of("userToken=a.b.c"));
     }
 
@@ -299,7 +368,7 @@ public class DataConnectControllerMvcTest {
                 .andExpect(jsonPath("$.errors[0].status", equalTo(400)))
                 .andExpect(jsonPath("$.errors[0].title", Matchers.containsString("name=value")));
 
-        verify(trinoDataConnectAdapter, never()).search(any(), any(), any(), any());
+        verify(trinoDataConnectAdapter, never()).search(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -350,8 +419,8 @@ public class DataConnectControllerMvcTest {
                                 + "?queryJobId=test-job-123"),
                         null),
                 QueryJob.builder().id("test-job-123").build());
-        when(trinoDataConnectAdapter.search(anyString(), any(), any(), any())).thenReturn(queuedPage);
-        when(trinoDataConnectAdapter.getNextSearchPage(anyString(), anyString(), any(), any()))
+        when(trinoDataConnectAdapter.search(anyString(), any(), any(), any(), any())).thenReturn(queuedPage);
+        when(trinoDataConnectAdapter.getNextSearchPage(anyString(), anyString(), any(), any(), any()))
                 .thenReturn(queuedPage);
 
         mockMvc.perform(post("/search")
@@ -364,7 +433,7 @@ public class DataConnectControllerMvcTest {
                 .andExpect(status().isOk());
 
         verify(trinoDataConnectAdapter, atLeastOnce())
-                .getNextSearchPage(eq(page), eq("test-job-123"), any(), any());
+                .getNextSearchPage(eq(page), eq("test-job-123"), any(), any(), any());
     }
 
     @Test
@@ -409,11 +478,11 @@ public class DataConnectControllerMvcTest {
         );
         
         // Mock the adapter behavior
-        when(trinoDataConnectAdapter.search(anyString(), any(), any(), any()))
+        when(trinoDataConnectAdapter.search(anyString(), any(), any(), any(), any()))
                 .thenReturn(emptyResponse);
         
         // Mock subsequent calls to getNextSearchPage
-        when(trinoDataConnectAdapter.getNextSearchPage(anyString(), anyString(), any(), any()))
+        when(trinoDataConnectAdapter.getNextSearchPage(anyString(), anyString(), any(), any(), any()))
                 .thenReturn(emptyResponse)  // First retry - still empty
                 .thenReturn(dataResponse);        // Second retry - has data
         
@@ -434,10 +503,10 @@ public class DataConnectControllerMvcTest {
                 .andExpect(jsonPath("$.data[1].column2", equalTo(456)));
         
         // Verify the adapter was called correctly
-        verify(trinoDataConnectAdapter).search(eq(testQuery), any(), any(), any());
+        verify(trinoDataConnectAdapter).search(eq(testQuery), any(), any(), any(), any());
         
         // Verify getNextSearchPage was called twice (retried until data was found)
-        verify(trinoDataConnectAdapter, times(2)).getNextSearchPage(anyString(), anyString(), any(), any());
+        verify(trinoDataConnectAdapter, times(2)).getNextSearchPage(anyString(), anyString(), any(), any(), any());
     }
 
     @Test
@@ -476,11 +545,11 @@ public class DataConnectControllerMvcTest {
         );
 
         // Mock the adapter behavior
-        when(trinoDataConnectAdapter.search(anyString(), any(), any(), any()))
+        when(trinoDataConnectAdapter.search(anyString(), any(), any(), any(), any()))
                 .thenReturn(emptyResponse);
 
         // Mock subsequent calls to getNextSearchPage
-        when(trinoDataConnectAdapter.getNextSearchPage(anyString(), anyString(), any(), any()))
+        when(trinoDataConnectAdapter.getNextSearchPage(anyString(), anyString(), any(), any(), any()))
                 .thenReturn(emptyResponse)
                 .thenReturn(emptyResponse)
                 .thenReturn(noDataNoNextPageResponse);
@@ -499,9 +568,9 @@ public class DataConnectControllerMvcTest {
                 .andExpect(jsonPath("$.pagination").doesNotExist());
 
         // Verify the adapter was called correctly
-        verify(trinoDataConnectAdapter).search(eq(testQuery), any(), any(), any());
+        verify(trinoDataConnectAdapter).search(eq(testQuery), any(), any(), any(), any());
 
         // Verify getNextSearchPage was called twice (retried until data was found)
-        verify(trinoDataConnectAdapter, times(3)).getNextSearchPage(anyString(), anyString(), any(), any());
+        verify(trinoDataConnectAdapter, times(3)).getNextSearchPage(anyString(), anyString(), any(), any(), any());
     }
 }
