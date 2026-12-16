@@ -18,7 +18,7 @@ public interface QueryJobDao {
     @SqlQuery("SELECT * FROM query_job WHERE id = :id AND tenant_id = :tenantId")
     Optional<QueryJob> get(@Bind TenantId tenantId, @Bind String id);
 
-    @SqlUpdate("INSERT INTO query_job (id, tenant_id, original_trace_id, query, schema, started_at, last_activity_at, next_page_url) VALUES (:id, :tenantId, :originalTraceId, :query, :schema, :startedAt, :lastActivityAt, :nextPageUrl)")
+    @SqlUpdate("INSERT INTO query_job (id, tenant_id, original_trace_id, query, schema, started_at, last_activity_at, next_page_url, network_origin) VALUES (:id, :tenantId, :originalTraceId, :query, :schema, :startedAt, :lastActivityAt, :nextPageUrl, :networkOrigin)")
     void create(@BindBean QueryJob queryJob);
 
     @SqlUpdate("UPDATE query_job SET finished_at = :finishedAt WHERE id = :id AND tenant_id = :tenantId")

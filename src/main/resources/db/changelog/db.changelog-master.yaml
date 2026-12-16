@@ -112,3 +112,14 @@ databaseChangeLog:
                           defaultValueComputed: now()
                           constraints:
                               nullable: false
+- changeSet:
+      id: 2026-12-16-query-job-network-origin
+      author: jfuerth
+      changes:
+          # The private network a query was started from; null for a query started from no private network.
+          - addColumn:
+                tableName: query_job
+                columns:
+                    - column:
+                          name: network_origin
+                          type: VARCHAR
