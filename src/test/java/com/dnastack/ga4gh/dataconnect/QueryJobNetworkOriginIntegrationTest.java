@@ -42,7 +42,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.MOCK,
         classes = DataConnectTrinoApplication.class,
-        properties = {"management.tracing.enabled=false", "tenant-lifecycle.enabled=false"}
+        properties = {
+                "management.tracing.enabled=false",
+                "tenant-lifecycle.enabled=false",
+                // Table data would otherwise ask these services, through a Wallet token, for the table's data model.
+                "app.collection-service.enabled=false",
+                "app.indexing-service.enabled=false"
+        }
 )
 @AutoConfigureMockMvc
 @ActiveProfiles("no-auth")
