@@ -2,6 +2,9 @@ package com.dnastack.ga4gh.dataconnect;
 
 import com.dnastack.ga4gh.dataconnect.adapter.trino.TrinoClient;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.TrinoDataPage;
+import com.dnastack.ga4gh.dataconnect.tenancy.TenantMirrorLifecycleHandler;
+import com.dnastack.tenancy.lifecycle.model.TenantSnapshot;
+import com.dnastack.tenancy.lifecycle.model.TenantStatus;
 import io.zonky.test.db.AutoConfigureEmbeddedDatabase;
 import org.junit.Before;
 import org.junit.Test;
@@ -15,6 +18,8 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.junit4.SpringJUnit4ClassRunner;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.util.UUID;
+
 import static io.zonky.test.db.AutoConfigureEmbeddedDatabase.DatabaseProvider.EMBEDDED;
 import static io.zonky.test.db.AutoConfigureEmbeddedDatabase.RefreshMode.AFTER_EACH_TEST_METHOD;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -25,6 +30,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -49,6 +55,9 @@ public class QueryJobNetworkOriginIntegrationTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @Autowired
+    private TenantMirrorLifecycleHandler lifecycleHandler;
 
     @MockitoBean
     private TrinoClient trinoClient;
@@ -99,5 +108,62 @@ public class QueryJobNetworkOriginIntegrationTest {
 
         mockMvc.perform(get("/search/" + PAGE).param("queryJobId", QUERY_ID).header("DNAstack-Network-Origin", "tre-1"))
                 .andExpect(status().isOk());
+    }
+
+    @Test
+    public void getNextPage_should_returnNotFound_when_aTableDataQueryIsReadFromAnotherNetwork() throws Exception {
+        mockMvc.perform(get("/table/catalog.schema.samples/data").header("DNAstack-Network-Origin", "tre-1"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/search/" + PAGE).param("queryJobId", QUERY_ID).header("DNAstack-Network-Origin", "public"))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/search/" + PAGE).param("queryJobId", QUERY_ID).header("DNAstack-Network-Origin", "tre-1"))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    public void getNextPage_should_returnNotFound_when_aTenantsQueryIsReadFromAnotherNetwork() throws Exception {
+        UUID tenantId = UUID.randomUUID();
+        lifecycleHandler.onTenantEnabled(TenantSnapshot.builder()
+                .id(tenantId)
+                .name("tenant-" + tenantId)
+                .status(TenantStatus.ENABLED)
+                .build());
+        mockMvc.perform(post("/tenants/" + tenantId + "/search")
+                        .header("DNAstack-Network-Origin", "tre-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\": \"SELECT 1\"}"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/tenants/" + tenantId + "/search/" + PAGE).param("queryJobId", QUERY_ID)
+                        .header("DNAstack-Network-Origin", "public"))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(delete("/tenants/" + tenantId + "/search/" + PAGE).param("queryJobId", QUERY_ID)
+                        .header("DNAstack-Network-Origin", "tre-2"))
+                .andExpect(status().isNotFound());
+        verify(trinoClient, never()).cancelQuery(anyString(), anyMap());
+        mockMvc.perform(get("/tenants/" + tenantId + "/search/" + PAGE).param("queryJobId", QUERY_ID)
+                        .header("DNAstack-Network-Origin", "tre-1"))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    public void search_should_returnBadRequest_when_theNetworkOriginHeaderIsMalformed() throws Exception {
+        mockMvc.perform(post("/search")
+                        .header("DNAstack-Network-Origin", "tre-1,tre-2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\": \"SELECT 1\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors[0].title").value("The DNAstack-Network-Origin header must be public or a private network id"));
+
+        verify(trinoClient, never()).query(anyString(), anyMap());
+    }
+
+    @Test
+    public void getNextPage_should_returnBadRequest_when_theNetworkOriginHeaderIsMalformed() throws Exception {
+        startQueryFrom("tre-1");
+
+        mockMvc.perform(get("/search/" + PAGE).param("queryJobId", QUERY_ID).header("DNAstack-Network-Origin", "TRE-1"))
+                .andExpect(status().isBadRequest());
     }
 }
