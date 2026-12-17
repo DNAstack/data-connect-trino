@@ -45,7 +45,7 @@ public class TableError {
             error.setTitle(throwable.getMessage());
         } else if (throwable instanceof InvalidQueryJobException invalidQueryJobException) {
             error.setTitle("The query corresponding to this search could not be found (" + invalidQueryJobException.getQueryJobId() + ")");
-        } else if (throwable instanceof ClientSuppliedCredentialsException) {
+        } else if (throwable instanceof ClientSuppliedCredentialsException || throwable instanceof MalformedNetworkOriginException) {
             // Refused at the request boundary, so the message says what the caller has to change.
             error.setTitle(throwable.getMessage());
         } else if (throwable instanceof QueryParsingException) {
