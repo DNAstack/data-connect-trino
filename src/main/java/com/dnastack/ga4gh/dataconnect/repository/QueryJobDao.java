@@ -21,13 +21,21 @@ public interface QueryJobDao {
     @SqlUpdate("INSERT INTO query_job (id, tenant_id, original_trace_id, query, schema, started_at, last_activity_at, next_page_url, network_origin) VALUES (:id, :tenantId, :originalTraceId, :query, :schema, :startedAt, :lastActivityAt, :nextPageUrl, :networkOrigin)")
     void create(@BindBean QueryJob queryJob);
 
-    @SqlUpdate("UPDATE query_job SET finished_at = :finishedAt WHERE id = :id AND tenant_id = :tenantId")
+    /**
+     * Records the query job as finished. This also clears the stored SQL text, which can hold literal values from
+     * the caller's data: once the job is finished, no later page needs the text to apply ga4gh_type. The column is
+     * NOT NULL, so the text becomes an empty string.
+     */
+    @SqlUpdate("UPDATE query_job SET finished_at = :finishedAt, query = '' WHERE id = :id AND tenant_id = :tenantId")
     void setFinishedAt(@Bind TenantId tenantId, @Bind Instant finishedAt, @Bind String id);
 
     @SqlUpdate("UPDATE query_job SET last_activity_at = :lastActivityAt WHERE id = :id AND tenant_id = :tenantId")
     void setLastActivityAt(@Bind TenantId tenantId, @Bind Instant lastActivityAt, @Bind String id);
 
-    @SqlUpdate("UPDATE query_job SET last_activity_at = NOW(), finished_at = NOW() WHERE id = :id AND tenant_id = :tenantId")
+    /**
+     * Records the query job as finished now. Like {@link #setFinishedAt}, this also clears the stored SQL text.
+     */
+    @SqlUpdate("UPDATE query_job SET last_activity_at = NOW(), finished_at = NOW(), query = '' WHERE id = :id AND tenant_id = :tenantId")
     void setQueryFinishedAndLastActivityTime(@Bind TenantId tenantId, @Bind String id);
 
     @SqlQuery("SELECT * FROM query_job WHERE next_page_url IS NOT NULL AND finished_at IS NULL AND tenant_id = :tenantId")

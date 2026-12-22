@@ -11,8 +11,6 @@ import com.dnastack.ga4gh.dataconnect.adapter.trino.TrinoDataConnectAdapter;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TableApiErrorException;
 import com.dnastack.ga4gh.dataconnect.model.NetworkOrigin;
 import com.dnastack.ga4gh.dataconnect.model.TableData;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.resilience4j.core.IntervalFunction;
 import io.github.resilience4j.retry.Retry;
 import io.github.resilience4j.retry.RetryConfig;
@@ -31,8 +29,6 @@ import java.util.function.Supplier;
 @RestController
 @Slf4j
 public class DataConnectController {
-
-    private static final ObjectMapper objectMapper = new ObjectMapper();
 
     /** The segment that separates this service's own prefix from the page Trino issued. */
     private static final String SEARCH_SEGMENT = "/search/";
@@ -85,7 +81,7 @@ public class DataConnectController {
                             @AuditIgnore @RequestHeader(value = "GA4GH-Search-Authorization", defaultValue = "") List<String> clientSuppliedCredentials) {
 
         try {
-            log.debug("Request: /search query= {}", dataConnectRequest.getSqlQuery());
+            log.debug("Request: /search");
             // Read once for the whole request: the header does not change between the attempts below.
             final Map<String, String> extraCredentials = clientSuppliedCredentialsReader.parse(clientSuppliedCredentials);
             final NetworkOrigin origin = NetworkOrigin.fromHeader(networkOriginHeader);
@@ -157,16 +153,7 @@ public class DataConnectController {
                                 : tableData.getPagination().getTrinoNextPageUrl().toString();
             }
 
-            if(log.isTraceEnabled()) {
-                try {
-                    String json = objectMapper.writeValueAsString(tableData);
-                    log.debug("Returning " + tableDataLength + " rows with nextURL=" + nextURL + " and trinoNextURL=" + trinoNextURL + " json: " + json);
-                } catch (JsonProcessingException e) {
-                    log.error("Error producing debug log output ", e);
-                }
-            }else{
-                log.debug("Returning " + tableDataLength + " rows with nextURL=" + nextURL + " and trinoNextURL=" + trinoNextURL);
-            }
+            log.debug("Returning " + tableDataLength + " rows with nextURL=" + nextURL + " and trinoNextURL=" + trinoNextURL);
         }
         return tableData;
     }

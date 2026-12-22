@@ -248,7 +248,6 @@ public class TrinoDataConnectAdapter {
         Map<String, String> extraCredentials,
         DataModel dataModel
     ) {
-        log.debug("searchAll: Query: {}", statement);
         TableData tableData = search(statement, request, NetworkOrigin.NO_PRIVATE_NETWORK, extraCredentials, dataModel);
         while (hasMore(tableData)) {
             log.debug("searchAll: Autoloading next page of data");
@@ -284,7 +283,13 @@ public class TrinoDataConnectAdapter {
         String rewrittenQuery = applyQueryRewrites(query);
         TrinoDataPage response = client.query(rewrittenQuery, extraCredentials);
         QueryJob queryJob = createQueryJob(response.id(), query, dataModel, pathOnly(response.nextUri()), origin);
-        return toTableData(response, queryJob, request);
+        TableData tableData = toTableData(response, queryJob, request);
+        if (!hasMore(tableData)) {
+            // No page follows this one, so nothing needs the stored query text again.
+            jdbi.useExtension(QueryJobDao.class,
+                dao -> dao.setFinishedAt(tenantContextAccessor.getTenantId(), Instant.now(), queryJob.getId()));
+        }
+        return tableData;
     }
 
     /**
@@ -329,9 +334,8 @@ public class TrinoDataConnectAdapter {
         QueryJob queryJob = getQueryJobFrom(queryJobId, origin);
 
         TrinoDataPage response = client.next(page, extraCredentials);
-        log.debug("[getNextSearchPage]response = {}", response);
         TableData tableData = toTableData(response, queryJob, request);
-        log.debug("[getNextSearchPage]tableData = {}", tableData);
+        log.debug("[getNextSearchPage] query job {} returned {} rows", queryJobId, tableData.getData().size());
         populateTableSchemaIfAvailable(queryJob, tableData);
 
         Instant currentTime = Instant.now();
@@ -1221,7 +1225,7 @@ public class TrinoDataConnectAdapter {
         matcher.appendTail(result);
         String transformedQuery = result.toString();
         if (!transformedQuery.equals(query)) {
-            log.debug("Quoted table names in query: {} -> {}", query, transformedQuery);
+            log.debug("Quoted table names in query");
         }
         return transformedQuery;
     }

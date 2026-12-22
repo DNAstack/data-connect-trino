@@ -395,6 +395,99 @@ public class TrinoDataConnectAdapterTest {
         assertThat(mockTrinoClient.cancelledPages, Matchers.contains(RELAYED_PAGE));
     }
 
+    private static final String GA4GH_TYPE_QUERY = "SELECT ga4gh_type(col1, '$ref:http://example.com/col1-schema') FROM t";
+
+    /**
+     * Makes the mock QueryJobDao forget the stored query text when a query job is recorded as finished, as the
+     * real statements do, so a later page read sees what the database would hold.
+     */
+    private void clearStoredQueryTextOnFinish() {
+        doAnswer(invocation -> {
+            currentQueryJob = currentQueryJob.toBuilder().query("").build();
+            return null;
+        }).when(queryJobDao).setFinishedAt(any(), any(), any());
+    }
+
+    /** A results page of query "q1" holding one row; {@code nextPage} is null on the last page. */
+    private static String resultsPage(String value, String nextPage) {
+        String nextUri = nextPage == null ? "null" : "\"http://trino.example.com/v1/statement/executing/q1/slug/" + nextPage + "\"";
+        return """
+                {
+                    "id": "q1",
+                    "nextUri": %s,
+                    "columns": [ { "name": "col1", "typeSignature": { "rawType": "varchar" } } ],
+                    "data": [ [ "%s" ] ]
+                }
+                """.formatted(nextUri, value);
+    }
+
+    @Test
+    public void getNextSearchPage_should_applyGa4ghType_on_everyPageOfAMultiPageQuery() {
+        clearStoredQueryTextOnFinish();
+        mockTrinoClient.setResponsePages(List.of(
+                """
+                    { "id": "q1", "nextUri": "http://trino.example.com/v1/statement/executing/q1/slug/1" }
+                """,
+                resultsPage("a", "2"),
+                resultsPage("b", null)
+        ));
+
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+        TableData middlePage = dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+        TableData lastPage = dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/2", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+
+        assertThat("ga4gh_type on a page before the last",
+                middlePage.getDataModel().getProperties().get("col1").getRef(), equalTo("http://example.com/col1-schema"));
+        assertThat("ga4gh_type on the last page",
+                lastPage.getDataModel().getProperties().get("col1").getRef(), equalTo("http://example.com/col1-schema"));
+    }
+
+    @Test
+    public void getNextSearchPage_should_clearTheStoredQueryText_when_itServesTheLastPage() {
+        clearStoredQueryTextOnFinish();
+        mockTrinoClient.setResponsePages(List.of(
+                """
+                    { "id": "q1", "nextUri": "http://trino.example.com/v1/statement/executing/q1/slug/1" }
+                """,
+                resultsPage("a", "2"),
+                resultsPage("b", null)
+        ));
+
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+        dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+        assertThat("stored query text while pages remain", currentQueryJob.getQuery(), equalTo(GA4GH_TYPE_QUERY));
+
+        dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/2", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+        assertThat("stored query text after the last page", currentQueryJob.getQuery(), equalTo(""));
+    }
+
+    @Test
+    public void search_should_clearTheStoredQueryText_when_theFirstPageIsTheLast() {
+        clearStoredQueryTextOnFinish();
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", null)));
+
+        TableData firstPage = dataConnectAdapter.search(
+                GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        assertThat("ga4gh_type on the only page",
+                firstPage.getDataModel().getProperties().get("col1").getRef(), equalTo("http://example.com/col1-schema"));
+        assertThat("stored query text after the only page", currentQueryJob.getQuery(), equalTo(""));
+    }
+
+    @Test
+    public void search_shouldNot_clearTheStoredQueryText_when_morePagesFollow() {
+        clearStoredQueryTextOnFinish();
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", "1")));
+
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        assertThat("stored query text while pages remain", currentQueryJob.getQuery(), equalTo(GA4GH_TYPE_QUERY));
+    }
+
     @Test
     public void biFunctionPattern_should_matchOnlyAGa4ghTypeCall() {
         String jsonFunctionQuery = "select id, phenopacket from sample_phenopackets.ga4gh_tables.gecco_phenopackets " +
