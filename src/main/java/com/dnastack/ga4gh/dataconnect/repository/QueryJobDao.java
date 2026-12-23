@@ -22,20 +22,30 @@ public interface QueryJobDao {
     void create(@BindBean QueryJob queryJob);
 
     /**
-     * Records the query job as finished. This also clears the stored SQL text, which can hold literal values from
-     * the caller's data: once the job is finished, no later page needs the text to apply ga4gh_type. The column is
-     * NOT NULL, so the text becomes an empty string.
+     * Sets the stored SQL text to an empty string (the column is NOT NULL) unless the statement is a SELECT: after any
+     * leading whitespace, comments and opening parentheses, its first keyword is SELECT or WITH. A SELECT keeps its
+     * text, because a page read again after the job has finished applies ga4gh_type from it. Any other statement,
+     * such as an INSERT that carries the caller's data as literal values, and any text this cannot classify, is cleared.
      */
-    @SqlUpdate("UPDATE query_job SET finished_at = :finishedAt, query = '' WHERE id = :id AND tenant_id = :tenantId")
+    String CLEAR_QUERY_UNLESS_SELECT = "query = CASE WHEN query ~* "
+        + "'^(\\s|\\(|--[^\\n]*\\n|/\\*([^*]|\\*+[^*/])*\\*+/)*(select|with)\\M' "
+        + "THEN query ELSE '' END";
+
+    /**
+     * Records the query job as finished, and clears its stored SQL text as {@link #CLEAR_QUERY_UNLESS_SELECT}
+     * describes.
+     */
+    @SqlUpdate("UPDATE query_job SET finished_at = :finishedAt, " + CLEAR_QUERY_UNLESS_SELECT + " WHERE id = :id AND tenant_id = :tenantId")
     void setFinishedAt(@Bind TenantId tenantId, @Bind Instant finishedAt, @Bind String id);
 
     @SqlUpdate("UPDATE query_job SET last_activity_at = :lastActivityAt WHERE id = :id AND tenant_id = :tenantId")
     void setLastActivityAt(@Bind TenantId tenantId, @Bind Instant lastActivityAt, @Bind String id);
 
     /**
-     * Records the query job as finished now. Like {@link #setFinishedAt}, this also clears the stored SQL text.
+     * Records the query job as finished now, and clears its stored SQL text as {@link #CLEAR_QUERY_UNLESS_SELECT}
+     * describes.
      */
-    @SqlUpdate("UPDATE query_job SET last_activity_at = NOW(), finished_at = NOW(), query = '' WHERE id = :id AND tenant_id = :tenantId")
+    @SqlUpdate("UPDATE query_job SET last_activity_at = NOW(), finished_at = NOW(), " + CLEAR_QUERY_UNLESS_SELECT + " WHERE id = :id AND tenant_id = :tenantId")
     void setQueryFinishedAndLastActivityTime(@Bind TenantId tenantId, @Bind String id);
 
     @SqlQuery("SELECT * FROM query_job WHERE next_page_url IS NOT NULL AND finished_at IS NULL AND tenant_id = :tenantId")
