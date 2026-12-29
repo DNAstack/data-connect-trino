@@ -378,8 +378,26 @@ public class TrinoDataConnectAdapter {
         if (response.nextUri() == null) {
             return;
         }
+        cancelInTrino(pathOnly(response.nextUri()), queryJobId, extraCredentials);
+    }
+
+    /**
+     * Finishes query job {@code queryJobId} and asks Trino to cancel its query, for a job whose next page
+     * {@code page} nobody will ask for. Trino holds a query until its client reads the last page or cancels it, so
+     * without this the query stays in Trino until the query cleanup sweep cancels it. This is best effort: a refused
+     * or failed cancellation is logged and changes nothing else.
+     *
+     * @param page the next-page path of the query, as this service read it from Trino
+     */
+    public void abandonQueryJob(String page, String queryJobId, Map<String, String> extraCredentials) {
+        jdbi.useExtension(QueryJobDao.class,
+            dao -> dao.setFinishedAt(tenantContextAccessor.getTenantId(), Instant.now(), queryJobId));
+        cancelInTrino(page, queryJobId, extraCredentials);
+    }
+
+    private void cancelInTrino(String page, String queryJobId, Map<String, String> extraCredentials) {
         try {
-            int status = client.cancelQuery(pathOnly(response.nextUri()), extraCredentials);
+            int status = client.cancelQuery(page, extraCredentials);
             if (!((status >= 200 && status <= 299) || status == HttpStatus.NOT_FOUND.value())) {
                 log.warn("Trino answered {} to the cancellation of query {}", status, queryJobId);
             }

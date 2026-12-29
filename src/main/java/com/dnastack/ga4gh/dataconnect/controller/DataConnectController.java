@@ -92,7 +92,7 @@ public class DataConnectController {
             // If the Trino query job is not executed within the given limit (~16 seconds) it falls back to return current response.
             // see https://github.com/DNAstack/data-connect-trino/pull/45
             final Retry retry = retryRegistry.retry("search");
-            final Supplier<TableData> tableDataSupplier = Retry.decorateSupplier(retry, new Supplier<>() {
+            final var pageReader = new Supplier<TableData>() {
                     TableData previousPage = tableData;
                     @Override
                     public TableData get() {
@@ -106,10 +106,18 @@ public class DataConnectController {
                         previousPage = nextSearchPage;
                         return nextSearchPage;
                     }
+                };
+            boolean answered = false;
+            try {
+                TableData page = Retry.decorateSupplier(retry, pageReader).get();
+                answered = true;
+                return page;
+            } finally {
+                if (!answered) {
+                    // The caller is answered with an error and so receives no link to the query's next page.
+                    abandonIfMorePages(pageReader.previousPage, extraCredentials);
                 }
-
-            );
-            return tableDataSupplier.get();
+            }
         } catch (Exception ex) {
             throw new TableApiErrorException(ex);
         }
@@ -179,6 +187,17 @@ public class DataConnectController {
             throw new TableApiErrorException(ex);
         }
         return ResponseEntity.noContent().build();
+    }
+
+    /** Releases the query of {@code lastPageRead} in Trino when that page links to a next page. */
+    private void abandonIfMorePages(TableData lastPageRead, Map<String, String> extraCredentials) {
+        if (lastPageRead.getPagination() == null || lastPageRead.getPagination().getNextPageUrl() == null) {
+            return;
+        }
+        trinoDataConnectAdapter.abandonQueryJob(
+            relayedPagePath(lastPageRead.getPagination().getNextPageUrl().getPath()),
+            lastPageRead.getQueryJob().getId(),
+            extraCredentials);
     }
 
     /**
