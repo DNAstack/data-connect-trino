@@ -11,8 +11,6 @@ import com.dnastack.ga4gh.dataconnect.adapter.trino.TrinoDataConnectAdapter;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TableApiErrorException;
 import com.dnastack.ga4gh.dataconnect.model.NetworkOrigin;
 import com.dnastack.ga4gh.dataconnect.model.TableData;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.resilience4j.core.IntervalFunction;
 import io.github.resilience4j.retry.Retry;
 import io.github.resilience4j.retry.RetryConfig;
@@ -31,8 +29,6 @@ import java.util.function.Supplier;
 @RestController
 @Slf4j
 public class DataConnectController {
-
-    private static final ObjectMapper objectMapper = new ObjectMapper();
 
     /** The segment that separates this service's own prefix from the page Trino issued. */
     private static final String SEARCH_SEGMENT = "/search/";
@@ -85,7 +81,7 @@ public class DataConnectController {
                             @AuditIgnore @RequestHeader(value = "GA4GH-Search-Authorization", defaultValue = "") List<String> clientSuppliedCredentials) {
 
         try {
-            log.debug("Request: /search query= {}", dataConnectRequest.getSqlQuery());
+            log.debug("Request: /search");
             // Read once for the whole request: the header does not change between the attempts below.
             final Map<String, String> extraCredentials = clientSuppliedCredentialsReader.parse(clientSuppliedCredentials);
             final NetworkOrigin origin = NetworkOrigin.fromHeader(networkOriginHeader);
@@ -96,7 +92,7 @@ public class DataConnectController {
             // If the Trino query job is not executed within the given limit (~16 seconds) it falls back to return current response.
             // see https://github.com/DNAstack/data-connect-trino/pull/45
             final Retry retry = retryRegistry.retry("search");
-            final Supplier<TableData> tableDataSupplier = Retry.decorateSupplier(retry, new Supplier<>() {
+            final var pageReader = new Supplier<TableData>() {
                     TableData previousPage = tableData;
                     @Override
                     public TableData get() {
@@ -110,10 +106,18 @@ public class DataConnectController {
                         previousPage = nextSearchPage;
                         return nextSearchPage;
                     }
+                };
+            boolean answered = false;
+            try {
+                TableData page = Retry.decorateSupplier(retry, pageReader).get();
+                answered = true;
+                return page;
+            } finally {
+                if (!answered) {
+                    // The caller is answered with an error and so receives no link to the query's next page.
+                    abandonIfMorePages(pageReader.previousPage, extraCredentials);
                 }
-
-            );
-            return tableDataSupplier.get();
+            }
         } catch (Exception ex) {
             throw new TableApiErrorException(ex);
         }
@@ -157,16 +161,7 @@ public class DataConnectController {
                                 : tableData.getPagination().getTrinoNextPageUrl().toString();
             }
 
-            if(log.isTraceEnabled()) {
-                try {
-                    String json = objectMapper.writeValueAsString(tableData);
-                    log.debug("Returning " + tableDataLength + " rows with nextURL=" + nextURL + " and trinoNextURL=" + trinoNextURL + " json: " + json);
-                } catch (JsonProcessingException e) {
-                    log.error("Error producing debug log output ", e);
-                }
-            }else{
-                log.debug("Returning " + tableDataLength + " rows with nextURL=" + nextURL + " and trinoNextURL=" + trinoNextURL);
-            }
+            log.debug("Returning " + tableDataLength + " rows with nextURL=" + nextURL + " and trinoNextURL=" + trinoNextURL);
         }
         return tableData;
     }
@@ -192,6 +187,17 @@ public class DataConnectController {
             throw new TableApiErrorException(ex);
         }
         return ResponseEntity.noContent().build();
+    }
+
+    /** Releases the query of {@code lastPageRead} in Trino when that page links to a next page. */
+    private void abandonIfMorePages(TableData lastPageRead, Map<String, String> extraCredentials) {
+        if (lastPageRead.getPagination() == null || lastPageRead.getPagination().getNextPageUrl() == null) {
+            return;
+        }
+        trinoDataConnectAdapter.abandonQueryJob(
+            relayedPagePath(lastPageRead.getPagination().getNextPageUrl().getPath()),
+            lastPageRead.getQueryJob().getId(),
+            extraCredentials);
     }
 
     /**

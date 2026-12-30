@@ -206,7 +206,6 @@ public class TrinoHttpClient implements TrinoClient {
 
             if (isRunning(trinoState) || trinoState.equalsIgnoreCase("finished")) {
                 log.trace("TrinoState: {}", trinoState);
-                log.trace("Trino Results: {}", trinoPage);
                 assert (trinoPage.columns() != null);
                 return trinoPage;
             } else {

@@ -3,7 +3,9 @@ package com.dnastack.ga4gh.dataconnect.adapter.trino;
 import com.dnastack.ga4gh.dataconnect.ApplicationConfig;
 import com.dnastack.ga4gh.dataconnect.DataModelSupplier;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.InvalidQueryJobException;
+import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.QueryParsingException;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoBadlyQualifiedNameException;
+import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoInternalErrorException;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoNoSuchCatalogException;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoUnknownTenantException;
 import com.dnastack.ga4gh.dataconnect.adapter.trino.exception.TrinoUserUnauthorizedException;
@@ -36,6 +38,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -93,6 +96,9 @@ public class TrinoDataConnectAdapterTest {
         /** The pages cancelQuery was asked to cancel, in call order. */
         final List<String> cancelledPages = new ArrayList<>();
 
+        /** When set, cancelQuery records the page and then throws this, to simulate Trino being unreachable. */
+        RuntimeException cancelFailure;
+
         void setResponsePages(List<String> responsePages) {
             responsePageIterator = responsePages.iterator();
         }
@@ -118,6 +124,9 @@ public class TrinoDataConnectAdapterTest {
         public int cancelQuery(String page, Map<String, String> extraCredentials) {
             log.info("Something called MockTrinoClient.cancelQuery({})", page);
             cancelledPages.add(page);
+            if (cancelFailure != null) {
+                throw cancelFailure;
+            }
             return cancelQueryStatus;
         }
     }
@@ -393,6 +402,309 @@ public class TrinoDataConnectAdapterTest {
         dataConnectAdapter.deleteQueryJob(RELAYED_PAGE, currentQueryJob.getId(), TRE_1, Map.of());
 
         assertThat(mockTrinoClient.cancelledPages, Matchers.contains(RELAYED_PAGE));
+    }
+
+    private static final String GA4GH_TYPE_QUERY = "SELECT ga4gh_type(col1, '$ref:http://example.com/col1-schema') FROM t";
+
+    /** A statement that is not a SELECT, so finishing its query job clears its stored text. */
+    private static final String INSERT_STATEMENT = "INSERT INTO t VALUES ('a')";
+
+    /**
+     * Makes the mock QueryJobDao record a query job as finished, as the real statements do. {@code clearsQueryText}
+     * says whether they also clear the job's stored query text, as they do for a statement that is not a SELECT.
+     */
+    private void recordFinish(boolean clearsQueryText) {
+        doAnswer(invocation -> {
+            currentQueryJob = finished(currentQueryJob, invocation.getArgument(1), clearsQueryText);
+            return null;
+        }).when(queryJobDao).setFinishedAt(any(), any(), any());
+        doAnswer(invocation -> {
+            currentQueryJob = finished(currentQueryJob, Instant.now(), clearsQueryText);
+            return null;
+        }).when(queryJobDao).setQueryFinishedAndLastActivityTime(any(), any());
+    }
+
+    private static QueryJob finished(QueryJob queryJob, Instant finishedAt, boolean clearsQueryText) {
+        QueryJob finishedJob = queryJob.toBuilder().finishedAt(finishedAt).build();
+        return clearsQueryText ? finishedJob.toBuilder().query("").build() : finishedJob;
+    }
+
+    /** A results page of query "q1" holding one row; {@code nextPage} is null on the last page. */
+    private static String resultsPage(String value, String nextPage) {
+        String nextUri = nextPage == null ? "null" : "\"http://trino.example.com/v1/statement/executing/q1/slug/" + nextPage + "\"";
+        return """
+                {
+                    "id": "q1",
+                    "nextUri": %s,
+                    "columns": [ { "name": "col1", "typeSignature": { "rawType": "varchar" } } ],
+                    "data": [ [ "%s" ] ]
+                }
+                """.formatted(nextUri, value);
+    }
+
+    @Test
+    public void getNextSearchPage_should_applyGa4ghType_on_everyPageOfAMultiPageQuery() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(
+                """
+                    { "id": "q1", "nextUri": "http://trino.example.com/v1/statement/executing/q1/slug/1" }
+                """,
+                resultsPage("a", "2"),
+                resultsPage("b", null)
+        ));
+
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+        TableData middlePage = dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+        TableData lastPage = dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/2", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+
+        assertThat("ga4gh_type on a page before the last",
+                middlePage.getDataModel().getProperties().get("col1").getRef(), equalTo("http://example.com/col1-schema"));
+        assertThat("ga4gh_type on the last page",
+                lastPage.getDataModel().getProperties().get("col1").getRef(), equalTo("http://example.com/col1-schema"));
+    }
+
+    @Test
+    public void getNextSearchPage_should_finishTheQueryJob_when_itServesTheLastPage() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(
+                """
+                    { "id": "q1", "nextUri": "http://trino.example.com/v1/statement/executing/q1/slug/1" }
+                """,
+                resultsPage("a", "2"),
+                resultsPage("b", null)
+        ));
+
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+        dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+        assertThat("finish time while pages remain", currentQueryJob.getFinishedAt(), nullValue());
+
+        dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/2", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+        assertThat("finish time after the last page", currentQueryJob.getFinishedAt(), notNullValue());
+    }
+
+    @Test
+    public void search_should_finishTheQueryJob_when_theFirstPageIsTheLast() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", null)));
+
+        TableData firstPage = dataConnectAdapter.search(
+                GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        assertThat("ga4gh_type on the only page",
+                firstPage.getDataModel().getProperties().get("col1").getRef(), equalTo("http://example.com/col1-schema"));
+        assertThat("finish time after the only page", currentQueryJob.getFinishedAt(), notNullValue());
+    }
+
+    @Test
+    public void search_shouldNot_finishTheQueryJob_when_morePagesFollow() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", "1")));
+
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        assertThat("finish time while pages remain", currentQueryJob.getFinishedAt(), nullValue());
+    }
+
+    /** A ga4gh_type call on a column no page holds, so converting any page with rows fails. */
+    private static final String GA4GH_TYPE_ON_MISSING_COLUMN_QUERY =
+            "SELECT ga4gh_type(missing, '$ref:http://example.com/missing-schema') FROM t";
+
+    /** The first page of query "q1", queued in Trino with no rows yet. */
+    private static final String QUEUED_FIRST_PAGE = """
+                { "id": "q1", "nextUri": "http://trino.example.com/v1/statement/executing/q1/slug/1" }
+            """;
+
+    @Test
+    public void search_should_finishTheQueryJob_when_theOnlyPageCannotBeConverted() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", null)));
+
+        assertThrows(QueryParsingException.class, () -> dataConnectAdapter.search(
+                GA4GH_TYPE_ON_MISSING_COLUMN_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null));
+
+        assertThat("finish time after the only page failed", currentQueryJob.getFinishedAt(), notNullValue());
+    }
+
+    @Test
+    public void search_should_finishTheQueryJob_when_aFirstPageWithMorePagesCannotBeConverted() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", "1")));
+
+        assertThrows(QueryParsingException.class, () -> dataConnectAdapter.search(
+                GA4GH_TYPE_ON_MISSING_COLUMN_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null));
+
+        assertThat("finish time after the first page failed", currentQueryJob.getFinishedAt(), notNullValue());
+    }
+
+    @Test
+    public void search_should_cancelTheTrinoQuery_when_aFirstPageWithMorePagesCannotBeConverted() {
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", "1")));
+
+        assertThrows(QueryParsingException.class, () -> dataConnectAdapter.search(
+                GA4GH_TYPE_ON_MISSING_COLUMN_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null));
+
+        assertThat(mockTrinoClient.cancelledPages, Matchers.contains("v1/statement/executing/q1/slug/1"));
+    }
+
+    @Test
+    public void search_should_keepTheConversionError_when_trinoRefusesTheCancellation() {
+        mockTrinoClient.cancelQueryStatus = HttpStatus.INTERNAL_SERVER_ERROR.value();
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", "1")));
+
+        assertThrows(QueryParsingException.class, () -> dataConnectAdapter.search(
+                GA4GH_TYPE_ON_MISSING_COLUMN_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null));
+
+        assertThat(mockTrinoClient.cancelledPages, Matchers.contains("v1/statement/executing/q1/slug/1"));
+    }
+
+    @Test
+    public void search_should_keepTheConversionError_when_trinoCannotBeReachedToCancel() {
+        mockTrinoClient.cancelFailure = new IllegalStateException("Trino is unreachable");
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", "1")));
+
+        assertThrows(QueryParsingException.class, () -> dataConnectAdapter.search(
+                GA4GH_TYPE_ON_MISSING_COLUMN_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null));
+
+        assertThat(mockTrinoClient.cancelledPages, Matchers.contains("v1/statement/executing/q1/slug/1"));
+    }
+
+    @Test
+    public void search_shouldNot_cancelTheTrinoQuery_when_theOnlyPageCannotBeConverted() {
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", null)));
+
+        assertThrows(QueryParsingException.class, () -> dataConnectAdapter.search(
+                GA4GH_TYPE_ON_MISSING_COLUMN_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null));
+
+        assertThat(mockTrinoClient.cancelledPages, Matchers.empty());
+    }
+
+    @Test
+    public void search_shouldNot_cancelTheTrinoQuery_when_morePagesFollow() {
+        mockTrinoClient.setResponsePages(List.of(resultsPage("a", "1")));
+
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        assertThat(mockTrinoClient.cancelledPages, Matchers.empty());
+    }
+
+    @Test
+    public void getNextSearchPage_should_finishTheQueryJob_when_aLaterPageCannotBeConverted() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(QUEUED_FIRST_PAGE, resultsPage("a", "2")));
+        dataConnectAdapter.search(
+                GA4GH_TYPE_ON_MISSING_COLUMN_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        assertThrows(QueryParsingException.class, () -> dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of()));
+
+        assertThat("finish time after a later page failed", currentQueryJob.getFinishedAt(), notNullValue());
+    }
+
+    @Test
+    public void getNextSearchPage_should_cancelTheTrinoQuery_when_aLaterPageWithMorePagesCannotBeConverted() {
+        mockTrinoClient.setResponsePages(List.of(QUEUED_FIRST_PAGE, resultsPage("a", "2")));
+        dataConnectAdapter.search(
+                GA4GH_TYPE_ON_MISSING_COLUMN_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        assertThrows(QueryParsingException.class, () -> dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of()));
+
+        assertThat(mockTrinoClient.cancelledPages, Matchers.contains("v1/statement/executing/q1/slug/2"));
+    }
+
+    @Test
+    public void getNextSearchPage_shouldNot_cancelTheTrinoQuery_when_itServesTheLastPage() {
+        mockTrinoClient.setResponsePages(List.of(QUEUED_FIRST_PAGE, resultsPage("a", null)));
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+
+        assertThat(mockTrinoClient.cancelledPages, Matchers.empty());
+    }
+
+    @Test
+    public void getNextSearchPage_should_finishTheQueryJob_when_trinoReportsTheQueryFailedOnALaterPage() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(QUEUED_FIRST_PAGE, """
+                {
+                  "id" : "q1",
+                  "nextUri" : null,
+                  "error" : {
+                    "failureInfo" : { "type" : "io.trino.spi.TrinoException", "message" : "constraint violated", "suppressed" : [ ], "stack" : [ ] },
+                    "message" : "constraint violated",
+                    "errorCode" : 16777216,
+                    "errorName" : "JDBC_ERROR",
+                    "errorType" : "EXTERNAL"
+                  },
+                  "stats" : { "state" : "FAILED" }
+                }
+                """));
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        assertThrows(TrinoInternalErrorException.class, () -> dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of()));
+
+        assertThat("finish time after Trino reported the query failed", currentQueryJob.getFinishedAt(), notNullValue());
+    }
+
+    @Test
+    public void getNextSearchPage_shouldNot_finishTheQueryJob_when_trinoCannotBeRead() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(QUEUED_FIRST_PAGE, "not a page"));
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+
+        assertThrows(UncheckedIOException.class, () -> dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of()));
+
+        assertThat("stored query text after Trino could not be read", currentQueryJob.getQuery(), equalTo(GA4GH_TYPE_QUERY));
+        assertThat("finish time after Trino could not be read", currentQueryJob.getFinishedAt(), nullValue());
+    }
+
+    @Test
+    public void getNextSearchPage_should_refuseThePage_when_theQueryJobHasFinishedAndItsTextWasCleared() {
+        recordFinish(true);
+        mockTrinoClient.setResponsePages(List.of(QUEUED_FIRST_PAGE, resultsPage("a", null), resultsPage("a", null)));
+        dataConnectAdapter.search(INSERT_STATEMENT, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+        dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+
+        InvalidQueryJobException refused = assertThrows(InvalidQueryJobException.class, () -> dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of()));
+
+        assertThat(refused.getQueryJobId(), equalTo("q1"));
+    }
+
+    @Test
+    public void getNextSearchPage_should_applyGa4ghType_when_aSelectQueryJobHasFinished() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(QUEUED_FIRST_PAGE, resultsPage("a", null), resultsPage("a", null)));
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of(), null);
+        dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+
+        TableData pageReadAgain = dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of());
+
+        assertThat("ga4gh_type on a page read again after the job finished",
+                pageReadAgain.getDataModel().getProperties().get("col1").getRef(), equalTo("http://example.com/col1-schema"));
+    }
+
+    @Test
+    public void getNextSearchPage_shouldNot_finishTheQueryJob_when_theRequestComesFromAnotherNetwork() {
+        recordFinish(false);
+        mockTrinoClient.setResponsePages(List.of(QUEUED_FIRST_PAGE, resultsPage("a", null)));
+        dataConnectAdapter.search(GA4GH_TYPE_QUERY, new MockHttpServletRequest(), TRE_1, Map.of(), null);
+
+        assertThrows(InvalidQueryJobException.class, () -> dataConnectAdapter.getNextSearchPage(
+                "v1/statement/executing/q1/slug/1", "q1", new MockHttpServletRequest(), NetworkOrigin.NO_PRIVATE_NETWORK, Map.of()));
+
+        assertThat("stored query text after a refused page read", currentQueryJob.getQuery(), equalTo(GA4GH_TYPE_QUERY));
+        verify(queryJobDao, never()).setFinishedAt(any(), any(), any());
     }
 
     @Test

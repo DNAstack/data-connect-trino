@@ -248,7 +248,6 @@ public class TrinoDataConnectAdapter {
         Map<String, String> extraCredentials,
         DataModel dataModel
     ) {
-        log.debug("searchAll: Query: {}", statement);
         TableData tableData = search(statement, request, NetworkOrigin.NO_PRIVATE_NETWORK, extraCredentials, dataModel);
         while (hasMore(tableData)) {
             log.debug("searchAll: Autoloading next page of data");
@@ -284,7 +283,20 @@ public class TrinoDataConnectAdapter {
         String rewrittenQuery = applyQueryRewrites(query);
         TrinoDataPage response = client.query(rewrittenQuery, extraCredentials);
         QueryJob queryJob = createQueryJob(response.id(), query, dataModel, pathOnly(response.nextUri()), origin);
-        return toTableData(response, queryJob, request);
+        // The job is over when no page follows this one or when this page cannot be converted, since the caller then
+        // has no next page to ask for. Either way, nothing needs the stored query text again.
+        boolean pageFollows = false;
+        try {
+            TableData tableData = toTableData(response, queryJob, request);
+            pageFollows = hasMore(tableData);
+            return tableData;
+        } finally {
+            if (!pageFollows) {
+                jdbi.useExtension(QueryJobDao.class,
+                    dao -> dao.setFinishedAt(tenantContextAccessor.getTenantId(), Instant.now(), queryJob.getId()));
+                cancelIfRunning(response, queryJob.getId(), extraCredentials);
+            }
+        }
     }
 
     /**
@@ -312,8 +324,8 @@ public class TrinoDataConnectAdapter {
      * The page {@code page} of query job {@code queryJobId}.
      *
      * @param origin the network the request comes from, which must be the one the query was started from
-     * @throws InvalidQueryJobException if the page belongs to another query, there is no such query job, or the query
-     * was started from another network
+     * @throws InvalidQueryJobException if the page belongs to another query, there is no such query job, the query
+     * was started from another network, or the query job has finished and its query text is cleared
      */
     public TableData getNextSearchPage(
         String page,
@@ -327,21 +339,73 @@ public class TrinoDataConnectAdapter {
             throw new InvalidQueryJobException(queryJobId);
         }
         QueryJob queryJob = getQueryJobFrom(queryJobId, origin);
-
-        TrinoDataPage response = client.next(page, extraCredentials);
-        log.debug("[getNextSearchPage]response = {}", response);
-        TableData tableData = toTableData(response, queryJob, request);
-        log.debug("[getNextSearchPage]tableData = {}", tableData);
-        populateTableSchemaIfAvailable(queryJob, tableData);
-
-        Instant currentTime = Instant.now();
-        TenantId tenantId = tenantContextAccessor.getTenantId();
-        jdbi.useExtension(QueryJobDao.class, dao -> dao.setLastActivityAt(tenantId, currentTime, queryJobId));
-        if (tableData.getPagination().getNextPageUrl() == null) {
-            jdbi.useExtension(QueryJobDao.class, dao -> dao.setFinishedAt(tenantId, currentTime, queryJobId));
+        if (queryJob.getFinishedAt() != null && (queryJob.getQuery() == null || queryJob.getQuery().isEmpty())) {
+            // The job has finished and its query text was cleared, so a page served now would silently lack the
+            // types ga4gh_type gives.
+            log.info("getNextSearchPage rejecting args: query job {} has finished and its query text is cleared", queryJobId);
+            throw new InvalidQueryJobException(queryJobId);
         }
 
-        return tableData;
+        // A Trino page that cannot be fetched leaves the job open, so the same page can be asked for again.
+        TrinoDataPage response = client.next(page, extraCredentials);
+        TenantId tenantId = tenantContextAccessor.getTenantId();
+        // The job is over when no page follows this one or when this page cannot be converted, since the caller then
+        // has no next page to ask for. Either way, nothing needs the stored query text again.
+        boolean pageFollows = false;
+        try {
+            TableData tableData = toTableData(response, queryJob, request);
+            log.debug("[getNextSearchPage] query job {} returned {} rows", queryJobId, tableData.getData().size());
+            populateTableSchemaIfAvailable(queryJob, tableData);
+
+            Instant currentTime = Instant.now();
+            jdbi.useExtension(QueryJobDao.class, dao -> dao.setLastActivityAt(tenantId, currentTime, queryJobId));
+            pageFollows = tableData.getPagination().getNextPageUrl() != null;
+            return tableData;
+        } finally {
+            if (!pageFollows) {
+                jdbi.useExtension(QueryJobDao.class, dao -> dao.setFinishedAt(tenantId, Instant.now(), queryJobId));
+                cancelIfRunning(response, queryJobId, extraCredentials);
+            }
+        }
+    }
+
+    /**
+     * Asks Trino to cancel the query when {@code response} names a next page, so a query whose job has finished
+     * early does not keep running. This is best effort: a refused or failed cancellation is logged and changes
+     * nothing else.
+     */
+    private void cancelIfRunning(TrinoDataPage response, String queryJobId, Map<String, String> extraCredentials) {
+        if (response.nextUri() == null) {
+            return;
+        }
+        cancelInTrino(pathOnly(response.nextUri()), queryJobId, extraCredentials);
+    }
+
+    /**
+     * Finishes query job {@code queryJobId} and asks Trino to cancel its query, for a job whose next page
+     * {@code page} nobody will ask for. Trino holds a query until its client reads the last page or cancels it, so
+     * without this the query stays in Trino until the query cleanup sweep cancels it. This is best effort: a refused
+     * or failed cancellation is logged and changes nothing else.
+     *
+     * @param page the next-page path of the query, as this service read it from Trino
+     */
+    public void abandonQueryJob(String page, String queryJobId, Map<String, String> extraCredentials) {
+        jdbi.useExtension(QueryJobDao.class,
+            dao -> dao.setFinishedAt(tenantContextAccessor.getTenantId(), Instant.now(), queryJobId));
+        cancelInTrino(page, queryJobId, extraCredentials);
+    }
+
+    private void cancelInTrino(String page, String queryJobId, Map<String, String> extraCredentials) {
+        try {
+            int status = client.cancelQuery(page, extraCredentials);
+            if (!((status >= 200 && status <= 299) || status == HttpStatus.NOT_FOUND.value())) {
+                log.warn("Trino answered {} to the cancellation of query {}", status, queryJobId);
+            }
+        } catch (RuntimeException e) {
+            // Catching this keeps the page's own outcome, which is what the caller is answered with. Only the type is
+            // logged, because a message could quote the query.
+            log.warn("Could not cancel query {} in Trino: {}", queryJobId, e.getClass().getName());
+        }
     }
 
     /**
@@ -1221,7 +1285,7 @@ public class TrinoDataConnectAdapter {
         matcher.appendTail(result);
         String transformedQuery = result.toString();
         if (!transformedQuery.equals(query)) {
-            log.debug("Quoted table names in query: {} -> {}", query, transformedQuery);
+            log.debug("Quoted table names in query");
         }
         return transformedQuery;
     }
